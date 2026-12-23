@@ -126,6 +126,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _engineSwitchPill.value = null
     }
 
+    data class VmSessionNotification(
+        val title: String,
+        val subtitle: String,
+        val isRemote: Boolean = true
+    )
+
+    private val _vmSessionNotification = MutableStateFlow<VmSessionNotification?>(null)
+    val vmSessionNotification: StateFlow<VmSessionNotification?> = _vmSessionNotification.asStateFlow()
+
+    fun dismissVmSessionNotification() {
+        _vmSessionNotification.value = null
+    }
+
+    val isRemoteAgentSession: StateFlow<Boolean> = streamManager.isRemoteAgentSession
+    val remoteSessionTransitionNonce: StateFlow<Long> = streamManager.remoteSessionTransitionNonce
+
     fun consumeOpenCodeLoginRequest() {
         _openCodeLoginRequested.value = false
     }
@@ -785,12 +801,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendComposerMessage(
         text: String,
         attachedImagePaths: List<String> = emptyList(),
+        attachedFilePaths: List<String> = emptyList(),
         attachedAudioPath: String? = null
     ) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() && attachedImagePaths.isEmpty() && attachedAudioPath == null) return
+        if (trimmed.isEmpty() && attachedImagePaths.isEmpty() && attachedFilePaths.isEmpty() && attachedAudioPath == null) return
 
-        if (trimmed.startsWith("/") && attachedImagePaths.isEmpty() && attachedAudioPath == null) {
+        if (trimmed.startsWith("/") && attachedImagePaths.isEmpty() && attachedFilePaths.isEmpty() && attachedAudioPath == null) {
             handleSlashCommand(trimmed)
             return
         }
@@ -799,6 +816,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val accepted = streamManager.enqueueOrSendPrompt(
                 text = trimmed,
                 attachedImagePaths = attachedImagePaths,
+                attachedFilePaths = attachedFilePaths,
                 attachedAudioPath = attachedAudioPath,
                 mode = appSettings.queuedMessagesMode.value
             )
@@ -811,12 +829,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val effectivePrompt = if (attachedImagePaths.isNotEmpty()) {
-            val tags = attachedImagePaths.joinToString("\n") { "![Attached Image]($it)" }
-            if (trimmed.isNotEmpty()) "$tags\n$trimmed" else tags
-        } else {
-            trimmed
-        }
+        val effectivePrompt = AttachmentHelpers.formatAttachmentsPrompt(
+            text = trimmed,
+            imagePaths = attachedImagePaths,
+            filePaths = attachedFilePaths
+        )
         if (!attachedAudioPath.isNullOrBlank()) {
             sendVoiceNote(File(attachedAudioPath), durationSeconds = 0, userPrompt = effectivePrompt)
             return
@@ -1655,14 +1672,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         startNewChat()
     }
 
-    fun resumeConversation(conversationId: String) {
+    fun resumeConversation(conversationId: String, engine: EngineType? = null) {
         if (_isSwitchingConversation.value) return
         _isSwitchingConversation.value = true
         liveVoiceCoordinator.stopLiveSession()
         liveVoiceCoordinator.stopAutoReadSpeaking()
         viewModelScope.launch {
             try {
-                streamManager.switchConversation(conversationId)
+                streamManager.switchConversation(conversationId, engine)
             } finally {
                 _isSwitchingConversation.value = false
             }
@@ -1678,6 +1695,60 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 _conversationTitle.value = null
                 streamManager.resetConversationSession()
+            } finally {
+                _isSwitchingConversation.value = false
+            }
+        }
+    }
+
+    /**
+     * Exits the current Antigravity session, launches `agy --remote-agent`, opens a new chat
+     * with a transition animation, and pops the M3 Expressive "VM Session Created" notification.
+     */
+    fun startRemoteAgentSession(onResult: (Result<Unit>) -> Unit = {}) {
+        if (_isSwitchingConversation.value) return
+        _isSwitchingConversation.value = true
+        liveVoiceCoordinator.stopLiveSession()
+        liveVoiceCoordinator.stopAutoReadSpeaking()
+        viewModelScope.launch {
+            try {
+                _conversationTitle.value = null
+                _vmSessionNotification.value = null
+                val result = streamManager.startRemoteAgentSession()
+                result.onSuccess {
+                    _vmSessionNotification.value = VmSessionNotification(
+                        title = "VM Session Created",
+                        subtitle = "Now the user can work here.",
+                        isRemote = true
+                    )
+                }.onFailure { err ->
+                    val detail = err.message?.takeIf { it.isNotBlank() } ?: "Unknown error"
+                    streamManager.addSystemNotice(
+                        message = "Failed to start Remote VM session (agy --remote-agent): $detail",
+                        isError = true
+                    )
+                }
+                onResult(result)
+            } finally {
+                _isSwitchingConversation.value = false
+            }
+        }
+    }
+
+    /**
+     * Exits the active Remote VM session and switches back to a fresh local Antigravity chat.
+     */
+    fun switchToLocalSession() {
+        if (_isSwitchingConversation.value) return
+        _isSwitchingConversation.value = true
+        liveVoiceCoordinator.stopLiveSession()
+        liveVoiceCoordinator.stopAutoReadSpeaking()
+        viewModelScope.launch {
+            try {
+                _conversationTitle.value = null
+                _vmSessionNotification.value = null
+                streamManager.switchToLocalSession()
+                showEngineSwitchPill("Switched back to local session")
             } finally {
                 _isSwitchingConversation.value = false
             }

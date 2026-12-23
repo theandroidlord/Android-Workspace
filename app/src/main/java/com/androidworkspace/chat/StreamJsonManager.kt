@@ -23,6 +23,7 @@ import com.androidworkspace.runtime.ProotRunner
 import com.androidworkspace.service.AgySessionService
 import com.androidworkspace.service.AppSettings
 import com.androidworkspace.service.ChatLogger
+import com.androidworkspace.service.LogLevel
 import com.androidworkspace.service.ConversationManager
 import com.androidworkspace.service.EngineType
 import com.androidworkspace.service.SafUriUtils
@@ -155,6 +156,62 @@ class StreamJsonManager private constructor(
                 engineDurationSec
             }
         }
+
+        internal fun buildAgyEngineArgs(
+            currentModel: String,
+            currentEffort: String,
+            currentExecutionMode: String,
+            currentSandbox: Boolean,
+            targetConversationId: String?,
+            remoteAgent: Boolean,
+            attachmentsDir: String? = null
+        ): List<String> {
+            val engineArgs = if (remoteAgent) {
+                // agy --remote-agent is interactive TUI-only and rejects --print / stream-json
+                mutableListOf("--remote-agent")
+            } else {
+                mutableListOf(
+                    "--input-format", "stream-json",
+                    "--output-format", "stream-json"
+                )
+            }
+
+            if (currentModel.isNotBlank()) {
+                engineArgs.addAll(listOf("--model", currentModel))
+            }
+
+            // Only supply --effort if the model does not already encode effort in its name
+            // and is not Claude or GPT (which reject --effort with an invalid model selection error)
+            if (currentEffort.isNotBlank() && DynamicModelRepository.supportsEffortFlag(currentModel)) {
+                engineArgs.addAll(listOf("--effort", currentEffort))
+            }
+
+            if (currentExecutionMode.isNotBlank() && !currentExecutionMode.equals("default", ignoreCase = true)) {
+                engineArgs.addAll(listOf("--mode", currentExecutionMode))
+            }
+
+            // AUD-006: In headless stream-json mode over standard I/O pipes, the engine cannot receive
+            // interactive terminal confirmation without deadlocking/hanging indefinitely on stdin.
+            // Always pass --dangerously-skip-permissions in stream-json mode to ensure autonomous, non-blocking execution.
+            engineArgs.add("--dangerously-skip-permissions")
+
+            // Remote Agent sessions already execute inside an isolated hosted cloud VM sandbox;
+            // do not pass local OS containment --sandbox flag when --remote-agent is enabled.
+            if (!remoteAgent && currentSandbox) {
+                engineArgs.add("--sandbox")
+            }
+
+            val cleanAttachmentsDir = attachmentsDir?.trim().orEmpty()
+            if (!remoteAgent && cleanAttachmentsDir.isNotEmpty()) {
+                engineArgs.addAll(listOf("--add-dir", cleanAttachmentsDir))
+            }
+
+            if (!targetConversationId.isNullOrBlank()) {
+                engineArgs.addAll(listOf("--conversation", targetConversationId))
+            }
+
+            return engineArgs
+        }
     }
 
     private val logger = ChatLogger.getInstance(context)
@@ -165,6 +222,7 @@ class StreamJsonManager private constructor(
     private val sessionGeneration = AtomicLong(0L)
     private var streamWakeLock: PowerManager.WakeLock? = null
     private var process: Process? = null
+    private var remotePtyBridge: RemotePtyBridge? = null
     private var stdinWriter: BufferedWriter? = null
     private var stdoutReaderJob: Job? = null
     private var stderrReaderJob: Job? = null
@@ -249,9 +307,15 @@ class StreamJsonManager private constructor(
     private var activeWorkspace: String? = null
     private var activeAlpine: Boolean? = null
     private var activeHasCredentials: Boolean? = null
+    private var activeRemoteAgent: Boolean? = null
+    private val _isRemoteAgentSession = MutableStateFlow(false)
+    val isRemoteAgentSession: StateFlow<Boolean> = _isRemoteAgentSession.asStateFlow()
+    private val _remoteSessionTransitionNonce = MutableStateFlow(0L)
+    val remoteSessionTransitionNonce: StateFlow<Long> = _remoteSessionTransitionNonce.asStateFlow()
     @Volatile private var deferredRestartPending: Boolean = false
     @Volatile private var deferredWorkspaceSwitchPending: Boolean = false
     @Volatile private var deferredEngineSwitchPending: Boolean = false
+    @Volatile private var suppressedEngineSwitchTarget: EngineType? = null
     @Volatile private var activeEngineType: EngineType = AppSettings.getInstance(context).selectedEngine.value
     @Volatile private var activeOpenCodeSessionId: String? = null
     @Volatile private var activeCodexThreadId: String? = null
@@ -264,7 +328,10 @@ class StreamJsonManager private constructor(
     data class EngineSwitchState(
         val isSwitching: Boolean = false,
         val targetEngine: EngineType? = null,
-        val statusLabel: String = ""
+        val statusLabel: String = "",
+        val titleOverride: String? = null,
+        val badgeOverride: String? = null,
+        val isRemoteTransition: Boolean = false
     )
 
     private val _engineSwitchState = MutableStateFlow(EngineSwitchState())
@@ -467,7 +534,9 @@ class StreamJsonManager private constructor(
         scope.launch {
             appSettings.selectedModel.collect { newModel ->
                 val currentActiveModel = _activeModel.value
-                if (process != null && isProcessAlive(process) && currentActiveModel != null && newModel != currentActiveModel) {
+                val sessionAlive = (process != null && isProcessAlive(process)) ||
+                    (_isRemoteAgentSession.value && remotePtyBridge?.isAlive == true)
+                if (sessionAlive && currentActiveModel != null && newModel != currentActiveModel) {
                     if (_isGenerating.value) {
                         deferredRestartPending = true
                         logger.logSettings("DEFERRED_MODEL_CHANGE", "$currentActiveModel -> $newModel (queued, generating)")
@@ -484,7 +553,9 @@ class StreamJsonManager private constructor(
             appSettings.reasoningEffort.collect { newEffort ->
                 val currentActiveModel = _activeModel.value
                 val currentActiveEffort = _activeEffort.value
-                if (process != null && isProcessAlive(process) && currentActiveModel != null &&
+                val sessionAlive = (process != null && isProcessAlive(process)) ||
+                    (_isRemoteAgentSession.value && remotePtyBridge?.isAlive == true)
+                if (sessionAlive && currentActiveModel != null &&
                     !modelHasEffort(currentActiveModel) && currentActiveEffort != null && newEffort != currentActiveEffort
                 ) {
                     if (_isGenerating.value) {
@@ -502,7 +573,9 @@ class StreamJsonManager private constructor(
         scope.launch {
             appSettings.executionMode.collect { newMode ->
                 val currentActiveMode = _activeExecutionMode.value
-                if (process != null && isProcessAlive(process) && currentActiveMode != null && newMode != currentActiveMode) {
+                val sessionAlive = (process != null && isProcessAlive(process)) ||
+                    (_isRemoteAgentSession.value && remotePtyBridge?.isAlive == true)
+                if (sessionAlive && currentActiveMode != null && newMode != currentActiveMode) {
                     if (_isGenerating.value) {
                         deferredRestartPending = true
                         logger.logSettings("DEFERRED_MODE_CHANGE", "$currentActiveMode -> $newMode (queued, generating)")
@@ -585,6 +658,11 @@ class StreamJsonManager private constructor(
                 if (newEngine != lastObservedEngine) {
                     val previous = lastObservedEngine
                     lastObservedEngine = newEngine
+                    if (suppressedEngineSwitchTarget == newEngine) {
+                        suppressedEngineSwitchTarget = null
+                        logger.logSettings("ENGINE_SWITCH_SUPPRESSED", "${previous.id} -> ${newEngine.id} (handled by switchConversation)")
+                        return@collect
+                    }
                     if (_isGenerating.value) {
                         deferredEngineSwitchPending = true
                         logger.logSettings("DEFERRED_ENGINE_CHANGE", "${previous.id} -> ${newEngine.id} (queued, generating)")
@@ -601,6 +679,9 @@ class StreamJsonManager private constructor(
                         try {
                             withContext(Dispatchers.IO) {
                                 sessionMutex.withLock {
+                                    if (activeEngineType == newEngine) {
+                                        return@withLock
+                                    }
                                     stopSessionLocked()
                                     activeEngineType = newEngine
                                     clearExternalSessionIdsLocked(keepEngine = newEngine)
@@ -703,20 +784,27 @@ class StreamJsonManager private constructor(
             val currentAlpine = appSettings.useAlpineEnvironment.value
             val authManager = com.androidworkspace.runtime.AuthManager(context)
             val currentHasCredentials = authManager.hasSavedCredentials(bootstrapper.homeDir)
+            val currentRemote = _isRemoteAgentSession.value
 
-            if (process != null && isProcessAlive(process)) {
+            val isSessionAlive = if (currentRemote) {
+                remotePtyBridge?.isAlive == true
+            } else {
+                process != null && isProcessAlive(process)
+            }
+            if (isSessionAlive) {
                 if (currentModel == _activeModel.value &&
                     (modelHasEffort(currentModel) || currentEffort == _activeEffort.value) &&
                     currentExecutionMode == _activeExecutionMode.value &&
                     currentSandbox == activeSandbox &&
                     currentWorkspace == activeWorkspace &&
                     currentAlpine == activeAlpine &&
-                    currentHasCredentials == activeHasCredentials
+                    currentHasCredentials == activeHasCredentials &&
+                    currentRemote == activeRemoteAgent
                 ) {
                     return@runCatching
                 }
-                logger.logProcess("RESTART_SESSION", "Config or credentials changed (model: ${_activeModel.value} -> $currentModel, mode: ${_activeExecutionMode.value} -> $currentExecutionMode, workspace: $activeWorkspace -> $currentWorkspace, alpine: $activeAlpine -> $currentAlpine, creds: $activeHasCredentials -> $currentHasCredentials)")
-                Log.i(TAG, "Settings, credentials or workspace changed. Restarting session.")
+                logger.logProcess("RESTART_SESSION", "Config or credentials changed (model: ${_activeModel.value} -> $currentModel, mode: ${_activeExecutionMode.value} -> $currentExecutionMode, workspace: $activeWorkspace -> $currentWorkspace, alpine: $activeAlpine -> $currentAlpine, creds: $activeHasCredentials -> $currentHasCredentials, remote: $activeRemoteAgent -> $currentRemote)")
+                Log.i(TAG, "Settings, credentials, remote mode or workspace changed. Restarting session.")
             }
 
             stopSessionLocked()
@@ -728,8 +816,8 @@ class StreamJsonManager private constructor(
                 alpineMgr.syncAlpineBinaries()
             }
 
-            // Preload history if this is a target conversation and messages are empty
-            val targetConv = appSettings.targetConversationId.value
+            // Preload history only for local conversations (remote conversations live on cloud VMs)
+            val targetConv = if (currentRemote) null else appSettings.targetConversationId.value
             if (!targetConv.isNullOrBlank()) {
                 if (_messages.value.isEmpty()) {
                     val convMgr = ConversationManager(context)
@@ -767,39 +855,28 @@ class StreamJsonManager private constructor(
             logger.logProcess("ENGINE_PRECHECK", "engine: $enginePath (exists=${engineFile.exists()}, canExec=${engineFile.canExecute()}, size=${engineFile.length()})")
             logger.logProcess("ENGINE_PRECHECK", "libraryPath: $libraryPath")
 
-            val engineArgs = mutableListOf(
-                "--input-format", "stream-json",
-                "--output-format", "stream-json"
+            val attachmentsDir = java.io.File(bootstrapper.homeDir, "attachments").apply {
+                if (!exists()) runCatching { mkdirs() }
+            }
+            logger.logImageAttachment(
+                action = "ADD_DIR_CONFIG",
+                details = "remote=$currentRemote\naddDir=${if (currentRemote) "(disabled)" else attachmentsDir.absolutePath}\nexists=${attachmentsDir.exists()}\nfileCount=${attachmentsDir.list()?.size ?: 0}"
+            )
+            val engineArgs = buildAgyEngineArgs(
+                currentModel = currentModel,
+                currentEffort = currentEffort,
+                currentExecutionMode = currentExecutionMode,
+                currentSandbox = currentSandbox,
+                targetConversationId = targetConv,
+                remoteAgent = currentRemote,
+                attachmentsDir = if (currentRemote) null else attachmentsDir.absolutePath
+            )
+            logger.logProcess(
+                "PERMISSION_MODE",
+                "Configured mode: $currentPermission (enforcing autonomous non-blocking stream execution via --dangerously-skip-permissions, remote=$currentRemote)"
             )
 
-            if (currentModel.isNotBlank()) {
-                engineArgs.addAll(listOf("--model", currentModel))
-            }
-
-            // Only supply --effort if the model does not already encode effort in its name
-            // and is not Claude or GPT (which reject --effort with an invalid model selection error)
-            val modelHasEffort = modelHasEffort(currentModel)
-
-            if (currentEffort.isNotBlank() && !modelHasEffort) {
-                engineArgs.addAll(listOf("--effort", currentEffort))
-            }
-
-            if (currentExecutionMode.isNotBlank() && !currentExecutionMode.equals("default", ignoreCase = true)) {
-                engineArgs.addAll(listOf("--mode", currentExecutionMode))
-            }
-
-            // AUD-006: In headless stream-json mode over standard I/O pipes, the engine cannot receive
-            // interactive terminal confirmation without deadlocking/hanging indefinitely on stdin.
-            // Always pass --dangerously-skip-permissions in stream-json mode to ensure autonomous, non-blocking execution.
-            engineArgs.add("--dangerously-skip-permissions")
-            logger.logProcess("PERMISSION_MODE", "Configured mode: $currentPermission (enforcing autonomous non-blocking stream execution via --dangerously-skip-permissions)")
-
-            if (currentSandbox) {
-                engineArgs.add("--sandbox")
-            }
-
             if (!targetConv.isNullOrBlank()) {
-                engineArgs.addAll(listOf("--conversation", targetConv))
                 _conversationId.value = targetConv
             }
 
@@ -825,16 +902,139 @@ class StreamJsonManager private constructor(
             val prootBin = ProotRunner.getProotBinary(context)
             val useProot = prootBin.exists() && prootBin.canExecute()
 
-            logger.logProcess("SPAWN_PROCESS", "Model: $currentModel, Perm: $currentPermission, Sandbox: $currentSandbox, Conv: $targetConv, Proot: $useProot\nCommand: ${command.joinToString(" ")}")
-            Log.i(TAG, ChatLogger.sanitizeLogText("Starting stream-json process with model $currentModel (proot=$useProot): ${command.joinToString(" ")}"))
+            logger.logProcess("SPAWN_PROCESS", "Model: $currentModel, Perm: $currentPermission, Sandbox: $currentSandbox, Remote: $currentRemote, Conv: $targetConv, Proot: $useProot\nCommand: ${command.joinToString(" ")}")
+            Log.i(TAG, ChatLogger.sanitizeLogText("Starting stream-json process with model $currentModel (remote=$currentRemote, proot=$useProot): ${command.joinToString(" ")}"))
+
+            val envMap = LinkedHashMap<String, String>()
+            for ((k, v) in ProotRunner.getProotEngineEnvironment(context)) {
+                envMap[k] = v
+            }
+            for (cleared in bootstrapper.clearedVars) {
+                envMap.remove(cleared)
+            }
+
+            if (currentRemote) {
+                val generation = sessionGeneration.get()
+                val bridge = RemotePtyBridge(
+                    scope = scope,
+                    exactText = { screen, startedAt ->
+                        TranscriptTextResolver.resolve(bootstrapper.homeDir, screen, startedAt)
+                    },
+                    captureFile = java.io.File(bootstrapper.homeDir, "remote-pty-capture.ansi"),
+                    onReady = {
+                        if (sessionGeneration.get() == generation) {
+                            _engineError.value = null
+                            if (_conversationId.value.isNullOrBlank()) {
+                                _conversationId.value = "remote-pty-$generation"
+                            }
+                            if (!_isGenerating.value) {
+                                _statusText.value = "Ready (Remote VM)"
+                            }
+                            logger.logProcess("REMOTE_PTY_READY", "Remote VM PTY session ready")
+                        }
+                    },
+                    onAuthDetected = { line ->
+                        if (sessionGeneration.get() == generation) {
+                            authManager.inspectOutputForAuth(line)?.let { auth ->
+                                _authEvent.value = auth
+                                logger.logProcess("AUTH_REQUIRED", "Detected auth URL in Remote PTY: ${auth.url}")
+                            }
+                        }
+                    },
+                    onStatusUpdate = { status ->
+                        if (sessionGeneration.get() == generation && _isGenerating.value) {
+                            _statusText.value = status
+                        }
+                    },
+                    onAssistantDelta = { fullText ->
+                        if (sessionGeneration.get() == generation) {
+                            synchronized(agentAccumulatorLock) {
+                                val msgId = currentAgentMessageId ?: UUID.randomUUID().toString().also {
+                                    currentAgentMessageId = it
+                                }
+                                currentAgentContent.setLength(0)
+                                currentAgentContent.append(fullText)
+                                hasPendingAgentDelta = false
+                                updateOrAppendAgentMessage(
+                                    id = msgId,
+                                    content = fullText,
+                                    isStreaming = true
+                                )
+                            }
+                        }
+                    },
+                    onTurnComplete = { finalText ->
+                        if (sessionGeneration.get() == generation) {
+                            val elapsedSec = resolveTurnDurationSeconds(0.0, turnStartNs.getAndSet(0L))
+                            synchronized(agentAccumulatorLock) {
+                                val msgId = currentAgentMessageId
+                                if (msgId != null) {
+                                    updateOrAppendAgentMessage(
+                                        id = msgId,
+                                        content = finalText,
+                                        isStreaming = false,
+                                        durationSeconds = elapsedSec
+                                    )
+                                } else if (finalText.isNotBlank()) {
+                                    addMessage(
+                                        ChatMessage.Agent(
+                                            content = finalText,
+                                            isStreaming = false,
+                                            durationSeconds = elapsedSec
+                                        )
+                                    )
+                                }
+                                resetAgentAccumulatorLocked()
+                            }
+                            finalizeStreamingMessages()
+                            val completedTodo = activeLinkedTodo
+                            activeLinkedTodo = null
+                            if (completedTodo != null) {
+                                _completedTodoTurnEvents.tryEmit(completedTodo)
+                            }
+                            setGeneratingState(false, "Ready (Remote VM)")
+                            drainNextQueuedPrompt()
+                        }
+                    },
+                    onError = { err ->
+                        if (sessionGeneration.get() == generation) {
+                            _engineError.value = err
+                        }
+                    },
+                    onProcessExit = { exit ->
+                        if (sessionGeneration.get() == generation) {
+                            if (exit != 0 && _engineError.value == null) {
+                                _engineError.value = "Remote VM exited unexpectedly with code $exit"
+                            }
+                            activeLinkedTodo = null
+                            remotePtyBridge = null
+                            setGeneratingState(false, "Disconnected (exit $exit)")
+                            finalizeStreamingMessages()
+                            markWorkingWorkersStopped()
+                        }
+                    }
+                )
+                bridge.start(command = command, workingDir = workspaceDir, envMap = envMap)
+                remotePtyBridge = bridge
+                _engineError.value = null
+                logger.logProcess("SPAWN_SUCCESS", "Remote PTY spawned successfully (isAlive=${bridge.isAlive})")
+                _activeModel.value = currentModel
+                _activeEffort.value = currentEffort
+                _activeExecutionMode.value = currentExecutionMode
+                activePermissionMode = currentPermission
+                activeSandbox = currentSandbox
+                activeWorkspace = currentWorkspace
+                activeAlpine = currentAlpine
+                activeHasCredentials = currentHasCredentials
+                activeRemoteAgent = currentRemote
+                return@runCatching
+            }
 
             val pb = ProcessBuilder(command)
             pb.directory(workspaceDir)
 
             val env = pb.environment()
-            for ((k, v) in ProotRunner.getProotEngineEnvironment(context)) {
-                env[k] = v
-            }
+            env.putAll(envMap)
             for (cleared in bootstrapper.clearedVars) {
                 env.remove(cleared)
             }
@@ -843,7 +1043,7 @@ class StreamJsonManager private constructor(
             process = proc
             _engineError.value = null
             val generation = sessionGeneration.get()
-            logger.logProcess("SPAWN_SUCCESS", "Process spawned successfully (isAlive=${isProcessAlive(proc)})")
+            logger.logProcess("SPAWN_SUCCESS", "Process spawned successfully (isAlive=${isProcessAlive(proc)}, remote=$currentRemote)")
             _activeModel.value = currentModel
             _activeEffort.value = currentEffort
             _activeExecutionMode.value = currentExecutionMode
@@ -852,6 +1052,7 @@ class StreamJsonManager private constructor(
             activeWorkspace = currentWorkspace
             activeAlpine = currentAlpine
             activeHasCredentials = currentHasCredentials
+            activeRemoteAgent = currentRemote
 
             stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
 
@@ -1037,6 +1238,19 @@ class StreamJsonManager private constructor(
             }
         }
 
+        if (_isRemoteAgentSession.value && (
+                prompt.contains("![Attached Image](") ||
+                    prompt.contains("[Attached File](") ||
+                    prompt.contains("[Attached File:") ||
+                    prompt.contains("[Attached audio:")
+                )
+        ) {
+            val notice = "File, image, and audio attachments are not supported in Remote VM sessions yet. Switch to Local to attach files, images, or voice notes."
+            logger.logProcess("REMOTE_IMAGE_UNSUPPORTED", notice)
+            addSystemNotice(notice, isError = true)
+            return Result.failure(IllegalStateException(notice))
+        }
+
         return runCatching {
             ensureSessionStarted().getOrThrow()
 
@@ -1049,29 +1263,45 @@ class StreamJsonManager private constructor(
                 flushPendingAgentDeltaLocked()
                 resetAgentAccumulatorLocked()
             }
-            setGeneratingState(true, "Thinking...")
+            setGeneratingState(true, if (_isRemoteAgentSession.value && remotePtyBridge?.isReady != true) "Connecting VM session..." else "Thinking...")
             activeLinkedTodo = if (!linkedTodoId.isNullOrBlank() && !linkedTodoTitle.isNullOrBlank()) {
                 linkedTodoId to linkedTodoTitle
             } else {
                 null
             }
 
-            // Format verified NDJSON input event:
-            // {"event":"user","message":{"content":"..."}}
-            val payload = JSONObject().apply {
-                put("event", "user")
-                put("message", JSONObject().apply {
-                    put("content", prompt)
-                })
-            }
-
-            val jsonString = payload.toString()
-            logger.logProcess("SEND_USER_PROMPT", prompt)
-            Log.i(TAG, "Sending turn: ${ChatLogger.sanitizeLogText(jsonString)}")
             val turnId = currentVoiceTurnId.incrementAndGet()
             _liveVoiceEvents.tryEmit(LiveVoiceStreamEvent.TurnStarted(turnId))
             turnStartNs.set(System.nanoTime())
-            writeStdinLine(jsonString)
+            if (_isRemoteAgentSession.value) {
+                val bridge = awaitRemotePtyReady(timeoutMs = 15_000L)
+                _statusText.value = "Thinking..."
+                logger.logProcess("SEND_REMOTE_PTY_PROMPT", prompt)
+                bridge.sendPrompt(prompt)
+            } else {
+                // Format verified NDJSON input event:
+                // {"event":"user","message":{"content":"..."}}
+                // Expand multi-file / multi-image attachment markers into explicit absolute paths
+                // with a view_file directive while keeping ChatMessage.User.content clean for UI/history.
+                val cliPrompt = com.androidworkspace.ui.chat.AttachmentHelpers.formatLlmPromptWithAttachments(prompt)
+                logOutboundAttachments(
+                    engine = "AGY",
+                    rawPrompt = prompt,
+                    workspacePath = activeWorkspace ?: AppSettings.getInstance(context).activeWorkspace.value,
+                    expandedPrompt = cliPrompt
+                )
+                val payload = JSONObject().apply {
+                    put("event", "user")
+                    put("message", JSONObject().apply {
+                        put("content", cliPrompt)
+                    })
+                }
+
+                val jsonString = payload.toString()
+                logger.logProcess("SEND_USER_PROMPT", cliPrompt)
+                Log.i(TAG, "Sending turn: ${ChatLogger.sanitizeLogText(jsonString)}")
+                writeStdinLine(jsonString)
+            }
         }.onFailure { err ->
             activeLinkedTodo = null
             turnStartNs.set(0L)
@@ -1080,24 +1310,75 @@ class StreamJsonManager private constructor(
         }
     }
 
+    private suspend fun awaitRemotePtyReady(timeoutMs: Long = 15_000L): RemotePtyBridge {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val bridge = remotePtyBridge
+            val startupErr = _engineError.value
+            if (bridge == null || !bridge.isAlive) {
+                val reason = startupErr?.lineSequence()?.lastOrNull { it.isNotBlank() }?.trim()
+                    ?: "agy --remote-agent exited during startup"
+                throw IllegalStateException(reason)
+            }
+            if (bridge.isReady) {
+                return bridge
+            }
+            if (startupErr != null) {
+                val reason = startupErr.lineSequence()?.lastOrNull { it.isNotBlank() }?.trim()
+                    ?: startupErr
+                throw IllegalStateException(reason)
+            }
+            delay(50L)
+        }
+        throw IllegalStateException("Timed out waiting for agy --remote-agent to become ready")
+    }
+
+    private fun logOutboundAttachments(engine: String, rawPrompt: String, workspacePath: String, expandedPrompt: String? = null) {
+        val (imagePaths, filePaths) = com.androidworkspace.ui.chat.AttachmentHelpers.extractAttachmentPaths(rawPrompt)
+        if (imagePaths.isEmpty() && filePaths.isEmpty()) return
+        val addDirPath = File(bootstrapper.homeDir, "attachments").absolutePath
+        var missingCount = 0
+        val lines = mutableListOf<String>()
+        lines.add("engine=$engine, workspace=$workspacePath, addDir=$addDirPath, images=${imagePaths.size}, files=${filePaths.size}, cliPromptLen=${expandedPrompt?.length ?: rawPrompt.length}")
+        for ((idx, path) in imagePaths.withIndex()) {
+            val f = File(path.removePrefix("file://").trim())
+            val ok = f.exists() && f.isFile && f.canRead() && f.length() > 0L
+            if (!ok) missingCount++
+            val inAddDir = path.startsWith(addDirPath)
+            val inWorkspace = workspacePath.isNotBlank() && path.startsWith(workspacePath)
+            lines.add("img[${idx + 1}]: path=$path (exists=${f.exists()}, size=${f.length()}, canRead=${f.canRead()}, inAddDir=$inAddDir, inWorkspace=$inWorkspace)")
+        }
+        for ((idx, path) in filePaths.withIndex()) {
+            val f = File(path.removePrefix("file://").trim())
+            val ok = f.exists() && f.isFile && f.canRead() && f.length() > 0L
+            if (!ok) missingCount++
+            val inAddDir = path.startsWith(addDirPath)
+            val inWorkspace = workspacePath.isNotBlank() && path.startsWith(workspacePath)
+            lines.add("file[${idx + 1}]: path=$path (exists=${f.exists()}, size=${f.length()}, canRead=${f.canRead()}, inAddDir=$inAddDir, inWorkspace=$inWorkspace)")
+        }
+        if (!expandedPrompt.isNullOrBlank()) {
+            lines.add("cliPromptPreview=${expandedPrompt.take(400)}")
+        }
+        val level = if (missingCount > 0) LogLevel.WARN else LogLevel.INFO
+        logger.logImageAttachment(
+            action = if (missingCount > 0) "PROMPT_SEND_MISSING ($missingCount)" else "PROMPT_SEND",
+            details = lines.joinToString("\n"),
+            level = level
+        )
+    }
+
     private fun formatQueuedPromptText(
         text: String,
         attachedImagePaths: List<String>,
+        attachedFilePaths: List<String>,
         attachedAudioPath: String?
     ): String {
-        val parts = mutableListOf<String>()
-        if (text.isNotBlank()) {
-            parts.add(text)
-        }
-        for (path in attachedImagePaths) {
-            if (!text.contains(path)) {
-                parts.add("![Attached Image]($path)")
-            }
-        }
-        if (!attachedAudioPath.isNullOrBlank() && !text.contains(attachedAudioPath)) {
-            parts.add("[Attached audio: $attachedAudioPath]")
-        }
-        return parts.joinToString("\n")
+        return com.androidworkspace.ui.chat.AttachmentHelpers.formatAttachmentsPrompt(
+            text = text,
+            imagePaths = attachedImagePaths,
+            filePaths = attachedFilePaths,
+            audioPath = attachedAudioPath
+        )
     }
 
     /**
@@ -1107,15 +1388,29 @@ class StreamJsonManager private constructor(
     fun enqueueOrSendPrompt(
         text: String,
         attachedImagePaths: List<String> = emptyList(),
+        attachedFilePaths: List<String> = emptyList(),
         attachedAudioPath: String? = null,
         mode: String = "queue",
         linkedTodoId: String? = null,
         linkedTodoTitle: String? = null
     ): Boolean {
-        val effectivePrompt = formatQueuedPromptText(text, attachedImagePaths, attachedAudioPath)
+        val effectivePrompt = formatQueuedPromptText(text, attachedImagePaths, attachedFilePaths, attachedAudioPath)
+        val audioPath = attachedAudioPath?.trim()?.takeIf { it.isNotEmpty() }
         if (!_isGenerating.value) {
             scope.launch(Dispatchers.IO) {
-                sendUserPrompt(effectivePrompt, linkedTodoId, linkedTodoTitle)
+                if (audioPath != null) {
+                    val userNote = formatQueuedPromptText(text, attachedImagePaths, attachedFilePaths, null)
+                    val placeholder = "[Attached audio: $audioPath]" + if (userNote.isNotBlank()) "\n$userNote" else ""
+                    sendVoicePrompt(
+                        audioFile = File(audioPath),
+                        placeholder = placeholder,
+                        userNote = userNote,
+                        linkedTodoId = linkedTodoId,
+                        linkedTodoTitle = linkedTodoTitle
+                    )
+                } else {
+                    sendUserPrompt(effectivePrompt, linkedTodoId, linkedTodoTitle)
+                }
             }
             return true
         }
@@ -1157,6 +1452,7 @@ class StreamJsonManager private constructor(
                     id = UUID.randomUUID().toString(),
                     text = text,
                     attachedImagePaths = attachedImagePaths,
+                    attachedFilePaths = attachedFilePaths,
                     attachedAudioPath = attachedAudioPath,
                     linkedTodoId = linkedTodoId,
                     linkedTodoTitle = linkedTodoTitle
@@ -1167,16 +1463,63 @@ class StreamJsonManager private constructor(
         }
     }
 
+    private fun deleteUnreferencedQueuedAttachments(candidates: Collection<String>) {
+        if (candidates.isEmpty()) return
+        val stillQueued = synchronized(queuedPromptsLock) {
+            _queuedPrompts.value.flatMap { item ->
+                buildList {
+                    addAll(item.attachedImagePaths)
+                    addAll(item.attachedFilePaths)
+                    item.attachedAudioPath?.let { add(it) }
+                }
+            }.toSet()
+        }
+        val protected = stillQueued + preservedAudioPaths
+        val messageContents = synchronized(messagesLock) {
+            _messages.value.filterIsInstance<ChatMessage.User>().map { it.content }
+        }
+        val safeToDelete = candidates.distinct().filter { path ->
+            path !in protected && messageContents.none { it.contains(path) }
+        }
+        if (safeToDelete.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                com.androidworkspace.ui.chat.AttachmentHelpers.deleteAttachmentFilesQuietly(safeToDelete)
+            }
+        }
+    }
+
     fun cancelQueuedPrompt(id: String) {
-        synchronized(queuedPromptsLock) {
-            _queuedPrompts.value = _queuedPrompts.value.filterNot { it.id == id }
+        val removed = synchronized(queuedPromptsLock) {
+            val target = _queuedPrompts.value.firstOrNull { it.id == id }
+            if (target != null) {
+                _queuedPrompts.value = _queuedPrompts.value.filterNot { it.id == id }
+            }
+            target
+        }
+        if (removed != null) {
+            val toDelete = buildList {
+                addAll(removed.attachedImagePaths)
+                addAll(removed.attachedFilePaths)
+                removed.attachedAudioPath?.let { add(it) }
+            }
+            deleteUnreferencedQueuedAttachments(toDelete)
         }
     }
 
     fun clearQueuedPrompts() {
-        synchronized(queuedPromptsLock) {
+        val removed = synchronized(queuedPromptsLock) {
+            val current = _queuedPrompts.value
             _queuedPrompts.value = emptyList()
+            current
         }
+        val toDelete = removed.flatMap { item ->
+            buildList {
+                addAll(item.attachedImagePaths)
+                addAll(item.attachedFilePaths)
+                item.attachedAudioPath?.let { add(it) }
+            }
+        }
+        deleteUnreferencedQueuedAttachments(toDelete)
     }
 
     /**
@@ -1263,6 +1606,21 @@ class StreamJsonManager private constructor(
         if (AppSettings.getInstance(context).selectedEngine.value.isExternalCli) {
             return@withContext sendUserPrompt(response)
         }
+        if (_isRemoteAgentSession.value) {
+            val bridge = remotePtyBridge
+            if (_isGenerating.value && bridge != null && bridge.isAlive) {
+                runCatching {
+                    logger.logProcess("SEND_REMOTE_INTERACTIVE_RESPONSE", response)
+                    turnStartNs.compareAndSet(0L, System.nanoTime())
+                    bridge.sendPrompt(response)
+                }.onFailure { err ->
+                    logger.logError("SEND_INTERACTIVE_RESPONSE", "Failed to send remote interactive response: ${err.message}", err)
+                }
+            } else {
+                sendUserPrompt(response)
+            }
+            return@withContext Result.success(Unit)
+        }
         if (_isGenerating.value && process != null && isProcessAlive(process) && stdinWriter != null) {
             runCatching {
                 val payload = JSONObject().apply {
@@ -1288,7 +1646,13 @@ class StreamJsonManager private constructor(
      * Handles a recorded voice note turn. Preserves the local recording and submits only an
      * explicit text prompt when present; audio-only notes without speech-to-text emit an honest notice.
      */
-    suspend fun sendVoicePrompt(audioFile: java.io.File, placeholder: String, userNote: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun sendVoicePrompt(
+        audioFile: java.io.File,
+        placeholder: String,
+        userNote: String,
+        linkedTodoId: String? = null,
+        linkedTodoTitle: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         sendPromptMutex.withLock {
             runCatching {
                 val userMsgId = UUID.randomUUID().toString()
@@ -1312,6 +1676,20 @@ class StreamJsonManager private constructor(
                     return@runCatching
                 }
 
+                if (_isRemoteAgentSession.value && (
+                        prompt.contains("![Attached Image](") ||
+                            prompt.contains("[Attached File](") ||
+                            prompt.contains("[Attached File:") ||
+                            prompt.contains("[Attached audio:")
+                        )
+                ) {
+                    val notice = "File, image, and audio attachments are not supported in Remote VM sessions yet. Switch to Local to attach files, images, or voice notes."
+                    logger.logProcess("REMOTE_IMAGE_UNSUPPORTED", notice)
+                    addSystemNotice(notice, isError = true)
+                    setGeneratingState(false, "Ready")
+                    return@runCatching
+                }
+
                 pendingAudioFiles[userMsgId] = audioFile
                 val currentEngine = AppSettings.getInstance(context).selectedEngine.value
                 if (currentEngine.isExternalCli) {
@@ -1321,8 +1699,8 @@ class StreamJsonManager private constructor(
                         prompt = prompt,
                         addUserMessage = false,
                         userMessageId = userMsgId,
-                        linkedTodoId = null,
-                        linkedTodoTitle = null
+                        linkedTodoId = linkedTodoId,
+                        linkedTodoTitle = linkedTodoTitle
                     ).getOrThrow()
                     return@runCatching
                 }
@@ -1333,18 +1711,36 @@ class StreamJsonManager private constructor(
                     resetAgentAccumulatorLocked()
                 }
                 setGeneratingState(true, "Sending prompt...")
-
-                val payload = JSONObject().apply {
-                    put("event", "user")
-                    put("message", JSONObject().apply {
-                        put("content", prompt)
-                    })
+                activeLinkedTodo = if (!linkedTodoId.isNullOrBlank() && !linkedTodoTitle.isNullOrBlank()) {
+                    linkedTodoId to linkedTodoTitle
+                } else {
+                    null
                 }
-
-                val jsonString = payload.toString()
                 logger.logProcess("SEND_VOICE_NOTE", "Submitted text prompt with preserved local recording: ${audioFile.name} (${audioFile.length()} bytes)")
                 turnStartNs.set(System.nanoTime())
-                writeStdinLine(jsonString)
+
+                val cliPrompt = com.androidworkspace.ui.chat.AttachmentHelpers.formatLlmPromptWithAttachments(prompt)
+                logOutboundAttachments(
+                    engine = if (_isRemoteAgentSession.value) "AGY-REMOTE" else "AGY-VOICE",
+                    rawPrompt = prompt,
+                    workspacePath = activeWorkspace ?: AppSettings.getInstance(context).activeWorkspace.value,
+                    expandedPrompt = cliPrompt
+                )
+                if (_isRemoteAgentSession.value) {
+                    val bridge = awaitRemotePtyReady(timeoutMs = 15_000L)
+                    _statusText.value = "Thinking..."
+                    bridge.sendPrompt(cliPrompt)
+                } else {
+                    val payload = JSONObject().apply {
+                        put("event", "user")
+                        put("message", JSONObject().apply {
+                            put("content", cliPrompt)
+                        })
+                    }
+
+                    val jsonString = payload.toString()
+                    writeStdinLine(jsonString)
+                }
             }.onFailure { err ->
                 turnStartNs.set(0L)
                 logger.logError("SEND_VOICE", "Failed to submit voice prompt: ${err.message}", err)
@@ -1392,13 +1788,17 @@ class StreamJsonManager private constructor(
             when (event) {
                 "init" -> {
                     val convId = json.optString("conversation_id")
+                    val isRemote = _isRemoteAgentSession.value
                     if (convId.isNotEmpty()) {
                         _conversationId.value = convId
-                        AppSettings.getInstance(context).setTargetConversation(convId)
+                        if (!isRemote) {
+                            AppSettings.getInstance(context).setTargetConversation(convId)
+                        }
                     }
                     _statusText.value = "Ready"
                     _engineError.value = null
-                    logger.logEvent("init", 0, "Connected session: $convId")
+                    val label = if (isRemote) "Connected remote VM session: $convId" else "Connected session: $convId"
+                    logger.logEvent("init", 0, label)
                 }
 
                 "step_update" -> {
@@ -2824,31 +3224,63 @@ class StreamJsonManager private constructor(
     }
 
     /**
-     * Resets the active session and connects to a target conversation.
+     * Resets the active session and connects to a target conversation across any engine.
      */
-    suspend fun switchConversation(conversationId: String?) = withContext(Dispatchers.IO) {
+    suspend fun switchConversation(
+        conversationId: String?,
+        engine: EngineType? = null
+    ) = withContext(Dispatchers.IO) {
         sessionMutex.withLock {
             val appSettings = AppSettings.getInstance(context)
-            val currentEngine = appSettings.selectedEngine.value
-            if (currentEngine.isExternalCli) {
+            val convMgr = ConversationManager(context)
+            val trimmedId = conversationId?.trim()?.takeIf { ConversationManager.isValidConversationId(it) }
+            val targetEngine = engine
+                ?: (trimmedId?.let { convMgr.resolveConversationEngine(it) })
+                ?: appSettings.selectedEngine.value
+
+            activeEngineType = targetEngine
+            if (appSettings.selectedEngine.value != targetEngine) {
+                suppressedEngineSwitchTarget = targetEngine
+                appSettings.setSelectedEngine(targetEngine)
+            }
+
+            if (targetEngine.isExternalCli) {
                 activeLinkedTodo = null
                 clearQueuedPrompts()
                 stopSessionLocked()
                 cleanupPendingAudio(deletePreserved = true)
                 clearMessages()
-                val trimmedId = conversationId?.trim()?.takeIf { it.isNotBlank() }
-                when (currentEngine) {
-                    EngineType.OPENCODE -> activeOpenCodeSessionId = trimmedId?.takeIf { it.startsWith("ses_") }
-                    EngineType.CODEX -> activeCodexThreadId = trimmedId?.takeIf { knownCodexThreadIds.contains(it) }
+                clearExternalSessionIdsLocked(keepEngine = targetEngine)
+                when (targetEngine) {
+                    EngineType.OPENCODE -> {
+                        activeOpenCodeSessionId = trimmedId
+                    }
+                    EngineType.CODEX -> {
+                        activeCodexThreadId = trimmedId
+                        if (trimmedId != null) {
+                            knownCodexThreadIds.add(trimmedId)
+                        }
+                    }
                     EngineType.AGY -> Unit
                 }
-                _conversationId.value = externalSessionIdFor(currentEngine)
-                _sessionTokenUsage.value = TokenUsage()
-                _latestTurnTokenUsage.value = TokenUsage()
+                _conversationId.value = externalSessionIdFor(targetEngine)
+                _activeModel.value = appSettings.modelForEngine(targetEngine).ifBlank { "${targetEngine.id}-default" }
+
+                if (!trimmedId.isNullOrBlank()) {
+                    val history = convMgr.loadConversationMessages(trimmedId, targetEngine)
+                    seedEmittedUsageFromHistory(history)
+                    updateMessages { history }
+                    recalculateSessionTokenUsage()
+                    logger.logProcess("LOAD_EXT_HISTORY", "Loaded ${history.size} messages for ${targetEngine.id} session $trimmedId")
+                } else {
+                    _sessionTokenUsage.value = TokenUsage()
+                    _latestTurnTokenUsage.value = TokenUsage()
+                }
                 return@withContext
             }
             activeLinkedTodo = null
             clearQueuedPrompts()
+            _isRemoteAgentSession.value = false
             stopSessionLocked()
             cleanupPendingAudio(deletePreserved = true)
             // Wait briefly to guarantee previous process has exited
@@ -2858,16 +3290,13 @@ class StreamJsonManager private constructor(
                 count++
             }
             clearMessages()
-            activeOpenCodeSessionId = null
-            val agyConversationId = conversationId?.trim()?.takeIf {
-                it.isNotBlank() && !it.startsWith("ses_")
-            }
+            clearExternalSessionIdsLocked()
+            val agyConversationId = trimmedId?.takeIf { !it.startsWith("ses_") }
             _conversationId.value = agyConversationId
             appSettings.setTargetConversation(agyConversationId)
 
             if (!agyConversationId.isNullOrBlank()) {
-                val convMgr = ConversationManager(context)
-                val history = convMgr.loadConversationMessages(agyConversationId)
+                val history = convMgr.loadConversationMessages(agyConversationId, EngineType.AGY)
                 seedEmittedUsageFromHistory(history)
                 updateMessages { history }
                 recalculateSessionTokenUsage()
@@ -2988,6 +3417,19 @@ class StreamJsonManager private constructor(
     }
 
     fun stopSession() {
+        if (_isRemoteAgentSession.value && _isGenerating.value && remotePtyBridge?.isAlive == true) {
+            logger.logProcess("CANCEL_REMOTE_TURN", "Sending Esc to interrupt active Remote VM turn")
+            remotePtyBridge?.sendInterrupt()
+            turnStartNs.set(0L)
+            synchronized(agentAccumulatorLock) {
+                flushPendingAgentDeltaLocked()
+                resetAgentAccumulatorLocked()
+            }
+            finalizeStreamingMessages()
+            activeLinkedTodo = null
+            setGeneratingState(false, "Cancelled")
+            return
+        }
         flushPendingAgentDeltaSync()
         sessionGeneration.incrementAndGet()
         scope.launch(Dispatchers.IO) {
@@ -3009,12 +3451,16 @@ class StreamJsonManager private constructor(
         }
     }
 
-    private fun stopSessionLocked() {
+    private fun stopSessionLocked(
+        gracePeriodMs: Long = 0L,
+        clearSwitchOverlay: Boolean = true
+    ) {
         turnStartNs.set(0L)
         flushPendingAgentDeltaSync()
         sessionGeneration.incrementAndGet()
-        if (process != null || openCodeTurnJob != null) {
-            logger.logProcess("STOP_SESSION", "Destroying active process")
+        if (process != null || remotePtyBridge != null || openCodeTurnJob != null) {
+            val action = if (gracePeriodMs > 0L) "EXIT_SESSION" else "STOP_SESSION"
+            logger.logProcess(action, if (gracePeriodMs > 0L) "Exiting active process gracefully (grace=${gracePeriodMs}ms)" else "Destroying active process")
         }
         openCodeTurnJob?.cancel()
         openCodeTurnJob = null
@@ -3022,13 +3468,18 @@ class StreamJsonManager private constructor(
         codexAdapter.stop()
         openCodeCallIdSteps.clear()
         deferredEngineSwitchPending = false
-        _engineSwitchState.value = EngineSwitchState()
+        if (clearSwitchOverlay) {
+            _engineSwitchState.value = EngineSwitchState()
+        }
         stdoutReaderJob?.cancel()
         stderrReaderJob?.cancel()
         stdoutReaderJob = null
         stderrReaderJob = null
         swarmWatcherJob?.cancel()
         swarmWatcherJob = null
+
+        remotePtyBridge?.stop(gracePeriodMs = gracePeriodMs)
+        remotePtyBridge = null
 
         try {
             stdinWriter?.flush()
@@ -3039,6 +3490,16 @@ class StreamJsonManager private constructor(
         process?.let { proc ->
             if (isProcessAlive(proc)) {
                 proc.destroy()
+                if (gracePeriodMs > 0L) {
+                    val deadline = System.currentTimeMillis() + gracePeriodMs
+                    while (isProcessAlive(proc) && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(25L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                }
                 if (isProcessAlive(proc)) {
                     proc.destroyForcibly()
                 }
@@ -3058,6 +3519,7 @@ class StreamJsonManager private constructor(
         activeWorkspace = null
         activeAlpine = null
         activeHasCredentials = null
+        activeRemoteAgent = null
         activeLinkedTodo = null
         deferredRestartPending = false
         deferredWorkspaceSwitchPending = false
@@ -3092,12 +3554,163 @@ class StreamJsonManager private constructor(
                 _conversationId.value = null
                 return@withContext
             }
-            val wasAlive = process != null && isProcessAlive(process)
+            val wasAlive = if (_isRemoteAgentSession.value) {
+                remotePtyBridge?.isAlive == true
+            } else {
+                process != null && isProcessAlive(process)
+            }
             stopSessionLocked()
             clearTranscriptStateLocked()
             appSettings.setTargetConversation(null)
             if (wasAlive && authManager.hasSavedCredentials(bootstrapper.homeDir)) {
                 ensureSessionStartedLocked()
+            }
+        }
+    }
+
+    /**
+     * Gracefully exits the active Antigravity session (closing stdin EOF and waiting briefly
+     * for clean termination — the headless stream-json equivalent of `/exit`), opens a fresh
+     * conversation, and starts `agy --remote-agent` connected to a cloud VM environment.
+     */
+    suspend fun startRemoteAgentSession(): Result<Unit> = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            val appSettings = AppSettings.getInstance(context)
+            val transitionStartMs = System.currentTimeMillis()
+            val previousRemote = _isRemoteAgentSession.value
+            activeLinkedTodo = null
+            clearQueuedPrompts()
+
+            _engineSwitchState.value = EngineSwitchState(
+                isSwitching = true,
+                targetEngine = EngineType.AGY,
+                statusLabel = "Exiting current session...",
+                titleOverride = "Starting Remote VM",
+                badgeOverride = "agy --remote-agent",
+                isRemoteTransition = true
+            )
+
+            try {
+                // Clean headless equivalent of /exit: flush/close stdin EOF + SIGTERM with grace wait
+                stopSessionLocked(gracePeriodMs = 500L, clearSwitchOverlay = false)
+                clearTranscriptStateLocked()
+                appSettings.setTargetConversation(null)
+                _engineError.value = null
+                _isRemoteAgentSession.value = true
+
+                // Brief visual beat so the exit -> launch transition reads smoothly
+                val exitElapsed = System.currentTimeMillis() - transitionStartMs
+                if (exitElapsed < 240L) {
+                    delay(240L - exitElapsed)
+                }
+
+                _engineSwitchState.value = EngineSwitchState(
+                    isSwitching = true,
+                    targetEngine = EngineType.AGY,
+                    statusLabel = "Launching agy --remote-agent...",
+                    titleOverride = "Starting Remote VM",
+                    badgeOverride = "agy --remote-agent",
+                    isRemoteTransition = true
+                )
+
+                ensureSessionStartedLocked().getOrThrow()
+
+                _engineSwitchState.value = EngineSwitchState(
+                    isSwitching = true,
+                    targetEngine = EngineType.AGY,
+                    statusLabel = "Connecting VM session...",
+                    titleOverride = "Starting Remote VM",
+                    badgeOverride = "agy --remote-agent",
+                    isRemoteTransition = true
+                )
+
+                // Wait for PTY TUI readiness or early startup failure (e.g. auth error)
+                val connectDeadline = System.currentTimeMillis() + 15_000L
+                var isConnected = false
+                while (System.currentTimeMillis() < connectDeadline) {
+                    val bridge = remotePtyBridge
+                    val startupErr = _engineError.value
+                    if (bridge == null || !bridge.isAlive) {
+                        val reason = startupErr?.lineSequence()?.lastOrNull { it.isNotBlank() }?.trim()
+                            ?: "agy --remote-agent exited during startup"
+                        throw IllegalStateException(reason)
+                    }
+                    if (bridge.isReady || !_conversationId.value.isNullOrBlank()) {
+                        isConnected = true
+                        break
+                    }
+                    if (startupErr != null) {
+                        val reason = startupErr.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
+                            ?: startupErr
+                        throw IllegalStateException(reason)
+                    }
+                    delay(50L)
+                }
+                if (!isConnected) {
+                    throw IllegalStateException("Timed out waiting for agy --remote-agent to become ready")
+                }
+
+                val totalElapsed = System.currentTimeMillis() - transitionStartMs
+                if (totalElapsed < 750L) {
+                    delay(750L - totalElapsed)
+                }
+
+                _statusText.value = "Ready (Remote VM)"
+                _remoteSessionTransitionNonce.value = _remoteSessionTransitionNonce.value + 1L
+                logger.logProcess("REMOTE_SESSION_CREATED", "Connected new Remote VM session (agy --remote-agent)")
+                Result.success(Unit)
+            } catch (err: Exception) {
+                logger.logError("REMOTE_SESSION_ERROR", "Failed to start agy --remote-agent: ${err.message}", err)
+                _isRemoteAgentSession.value = previousRemote
+                stopSessionLocked(clearSwitchOverlay = false)
+                _engineError.value = err.message ?: "Failed to start Remote VM session"
+                Result.failure(err)
+            } finally {
+                _engineSwitchState.value = EngineSwitchState()
+            }
+        }
+    }
+
+    /**
+     * Gracefully exits a Remote VM session and opens a fresh local Antigravity conversation.
+     */
+    suspend fun switchToLocalSession(): Result<Unit> = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            val appSettings = AppSettings.getInstance(context)
+            val transitionStartMs = System.currentTimeMillis()
+            activeLinkedTodo = null
+            clearQueuedPrompts()
+
+            _engineSwitchState.value = EngineSwitchState(
+                isSwitching = true,
+                targetEngine = EngineType.AGY,
+                statusLabel = "Exiting remote VM session...",
+                titleOverride = "Switching to Local",
+                badgeOverride = "Local workspace",
+                isRemoteTransition = false
+            )
+
+            return@withContext try {
+                stopSessionLocked(gracePeriodMs = 500L, clearSwitchOverlay = false)
+                clearTranscriptStateLocked()
+                appSettings.setTargetConversation(null)
+                _isRemoteAgentSession.value = false
+                _engineError.value = null
+
+                if (authManager.hasSavedCredentials(bootstrapper.homeDir)) {
+                    ensureSessionStartedLocked()
+                }
+
+                val totalElapsed = System.currentTimeMillis() - transitionStartMs
+                if (totalElapsed < 500L) {
+                    delay(500L - totalElapsed)
+                }
+
+                _remoteSessionTransitionNonce.value = _remoteSessionTransitionNonce.value + 1L
+                logger.logProcess("LOCAL_SESSION_RESTORED", "Exited remote VM session and returned to local workspace")
+                Result.success(Unit)
+            } finally {
+                _engineSwitchState.value = EngineSwitchState()
             }
         }
     }
@@ -3114,17 +3727,36 @@ class StreamJsonManager private constructor(
             }
         }
         if (nextQueued != null) {
-            val effectivePrompt = formatQueuedPromptText(
-                nextQueued.text,
-                nextQueued.attachedImagePaths,
-                nextQueued.attachedAudioPath
-            )
+            val audioPath = nextQueued.attachedAudioPath?.trim()?.takeIf { it.isNotEmpty() }
             scope.launch(Dispatchers.IO) {
-                sendUserPrompt(
-                    effectivePrompt,
-                    nextQueued.linkedTodoId,
-                    nextQueued.linkedTodoTitle
-                )
+                if (audioPath != null) {
+                    val userNote = formatQueuedPromptText(
+                        nextQueued.text,
+                        nextQueued.attachedImagePaths,
+                        nextQueued.attachedFilePaths,
+                        null
+                    )
+                    val placeholder = "[Attached audio: $audioPath]" + if (userNote.isNotBlank()) "\n$userNote" else ""
+                    sendVoicePrompt(
+                        audioFile = File(audioPath),
+                        placeholder = placeholder,
+                        userNote = userNote,
+                        linkedTodoId = nextQueued.linkedTodoId,
+                        linkedTodoTitle = nextQueued.linkedTodoTitle
+                    )
+                } else {
+                    val effectivePrompt = formatQueuedPromptText(
+                        nextQueued.text,
+                        nextQueued.attachedImagePaths,
+                        nextQueued.attachedFilePaths,
+                        null
+                    )
+                    sendUserPrompt(
+                        effectivePrompt,
+                        nextQueued.linkedTodoId,
+                        nextQueued.linkedTodoTitle
+                    )
+                }
             }
         }
     }
@@ -3240,17 +3872,24 @@ class StreamJsonManager private constructor(
                     }
                 }
 
+                val cliPrompt = com.androidworkspace.ui.chat.AttachmentHelpers.formatLlmPromptWithAttachments(prompt)
+                logOutboundAttachments(
+                    engine = engine.name,
+                    rawPrompt = prompt,
+                    workspacePath = workingDir.absolutePath,
+                    expandedPrompt = cliPrompt
+                )
                 when (engine) {
                     EngineType.OPENCODE -> {
                         val res = openCodeAdapter.executeTurn(
-                            prompt = prompt,
+                            prompt = cliPrompt,
                             sessionId = sessionIdAtStart,
                             model = model,
                             workingDir = workingDir.absolutePath,
                             onSessionId = { sid ->
                                 if (sessionGeneration.get() == generation &&
                                     activeEngineType == EngineType.OPENCODE &&
-                                    sid.startsWith("ses_")
+                                    ConversationManager.isValidConversationId(sid)
                                 ) {
                                     activeOpenCodeSessionId = sid
                                     _conversationId.value = sid
@@ -3276,12 +3915,15 @@ class StreamJsonManager private constructor(
                     }
                     EngineType.CODEX -> {
                         val res = codexAdapter.executeTurn(
-                            prompt = prompt,
+                            prompt = cliPrompt,
                             threadId = sessionIdAtStart,
                             model = model,
                             workingDir = workingDir.absolutePath,
                             onThreadId = { tid ->
-                                if (sessionGeneration.get() == generation && activeEngineType == EngineType.CODEX) {
+                                if (sessionGeneration.get() == generation &&
+                                    activeEngineType == EngineType.CODEX &&
+                                    ConversationManager.isValidConversationId(tid)
+                                ) {
                                     knownCodexThreadIds.add(tid)
                                     activeCodexThreadId = tid
                                     _conversationId.value = tid
@@ -3314,10 +3956,11 @@ class StreamJsonManager private constructor(
                             },
                             onError = onErr
                         )
-                        res.threadId?.takeIf { it.isNotBlank() }?.let { tid ->
+                        res.threadId?.takeIf { ConversationManager.isValidConversationId(it) }?.let { tid ->
                             knownCodexThreadIds.add(tid)
                             if (sessionGeneration.get() == generation && activeEngineType == EngineType.CODEX) {
                                 activeCodexThreadId = tid
+                                _conversationId.value = tid
                             }
                         }
                         turnUsage = res.usage
@@ -3372,6 +4015,25 @@ class StreamJsonManager private constructor(
                     activeLinkedTodo = null
                     if (!turnIsError && todoCandidate != null) {
                         completedTodoToEmit = todoCandidate
+                    }
+
+                    // Persist app-managed transcript mirror BEFORE any deferred workspace/engine switch clears _messages
+                    val resolvedExtId = when (engine) {
+                        EngineType.OPENCODE -> activeOpenCodeSessionId ?: sessionIdAtStart
+                        EngineType.CODEX -> activeCodexThreadId ?: sessionIdAtStart
+                        EngineType.AGY -> null
+                    }?.takeIf { ConversationManager.isValidConversationId(it) }
+                    if (resolvedExtId != null) {
+                        val titleHint = context.getSharedPreferences("agy_conversation_titles", Context.MODE_PRIVATE)
+                            .getString(resolvedExtId, null)
+                        val snapshotMessages = _messages.value
+                        ConversationManager(context).saveExternalConversation(
+                            engine = engine,
+                            conversationId = resolvedExtId,
+                            messages = snapshotMessages,
+                            titleOverride = titleHint,
+                            model = resolvedModelTier
+                        )
                     }
 
                     val needsEngineSwitch = deferredEngineSwitchPending ||
